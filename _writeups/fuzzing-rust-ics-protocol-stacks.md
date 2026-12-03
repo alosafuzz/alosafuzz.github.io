@@ -139,6 +139,44 @@ rather than bouncing off an early framing check, is most of the work. The result
 deeper path are a separate question and are not reported here. The point for this writeup
 is the method that reaches it.
 
+## A second Rust stack: where the unsafe is not on the parse path
+
+[pnio-rs](https://github.com/core-engineering/pnio-rs) is a pure-Rust PROFINET IO-Device, the
+subdevice side that answers a controller, so its parsers take whatever a controller or any host on the
+segment sends. Running the novelty gate first: virgin, no shipped fuzzer, dual MIT/Apache.
+
+It makes a useful contrast with ethercrab, because the first thing the method asks is where the parse
+path leaves safe code, and here the answer is nowhere. The crate has 35 `unsafe` blocks, but every one
+is in the OS-interface layer: the AF_PACKET raw socket and the real-time scheduler syscalls. The wire
+decoders, for DCP, for the connection-manager RPC, for the alarm and cyclic-frame paths, contain no
+`unsafe` at all. So for attacker bytes the island is empty, and the only yield left is availability: a
+panic on an unchecked index, an overflow, an unbounded allocation driven by a count field, a hang. The
+same shape as the Java lane, in a different language.
+
+That also means no in-crate window was needed. Every parse entry pnio-rs exposes is a public
+`fn(&[u8]) -> Result<_, _>`, so three fuzz targets, driving the unauthenticated DCP parsers, the
+AR-establishment connection-manager blocks, and the DCE/RPC transport plus alarms and the RT frame,
+call the real code directly with no source edits. About 130 million executions across the three, under
+the address sanitizer with debug assertions on for overflow and a timeout for hangs. No panic, no
+overflow abort, no hang, and flat peak memory, which is the part that matters for a connect parser: it
+bounds the allocations it makes off wire count and length fields instead of trusting them.
+
+## The same holds in Go
+
+The method carries to any memory-safe language, and Go made a clean corroboration. Go has no `unsafe`
+island to speak of in these stacks, so the yield is purely availability from the start, and Go's native
+`go test -fuzz` compiles the harness inside the package, which is the free version of the in-crate
+window: the fuzz function calls the unexported frame decoder directly, no shim required.
+
+Two virgin stacks, both clean. [simonvetter/modbus](https://github.com/simonvetter/modbus) (MIT) on its
+TCP server path, the MBAP frame parse plus the full function-code dispatch, held up across about six
+million executions; the server validates the declared length and each function's payload length and
+quantity range before indexing. [eddielth/iec104](https://github.com/eddielth/iec104), an IEC 60870-5-104
+decoder, held up across roughly thirty million, including the ASDU information-object loop that walks up
+to 127 objects dispatching per type, because the loop checks the remaining bytes before each object
+address and each per-type read. The recurring pattern across all of these, Rust and Go alike, is dull
+and reassuring: length and count fields are validated before any index or allocation.
+
 ## The limits of this pass
 
 The decode-layer result is a strong first pass, not a proof. Coverage-guided fuzzing is
@@ -149,10 +187,14 @@ sanitizer covers the out-of-bounds and use-after-free classes; the memory saniti
 which catches reads of uninitialized memory, is a separate nightly run worth doing on the
 `unsafe` reads specifically.
 
-The reusable part is the method. A Rust ICS stack is not safe just because it is Rust.
-The parse is memory-safe exactly up to the first `unsafe` block, and the derive macros
-that make zero-copy decoding ergonomic are generating those blocks for you, out of sight.
-Point the address sanitizer at them, open an in-crate window so you are fuzzing the real
-private decoders and not a drifted copy, and the campaign tells you whether the bounds
-check in front of each unsafe read is actually there. When it is, that is a result worth
-writing down. When it is not, the sanitizer will say so on the first short frame.
+The reusable part is the method, and it has one question at its center: where does the parse path
+leave safe code. A Rust ICS stack is not safe just because it is Rust; the parse is memory-safe exactly
+up to the first `unsafe` block, and the derive macros that make zero-copy decoding ergonomic are
+generating those blocks for you, out of sight. Find them, point the address sanitizer at them, and open
+an in-crate window so you are fuzzing the real private decoders and not a drifted copy. Where the path
+has no `unsafe` at all, as in pnio-rs and in the Go stacks, the corruption class is simply gone and the
+only thing left to find is an availability bug: a panic, an overflow, an unbounded allocation, a hang.
+Four stacks in, across Rust and Go, the answer kept coming back the same, that the bounds and count
+checks are there before the index. That is a result worth writing down, both because a clean parser is
+worth knowing about and because the next person does not have to repeat the run. When the check is
+missing, the sanitizer or the panic will say so on the first short frame.
