@@ -154,6 +154,12 @@ lesson: confirm the stack *implements* the surface before trusting a "clean" run
 - **cpppo** (Python) and **pycomm3** — clients for building valid seed requests.
 - **OpENer** (ODVA's open-source EtherNet/IP adapter, C) — compilable →
   ASan/coverage-guided target for the CIP parser.
+- **rust-ethernet-ip** (sergiogallegos/rust-ethernet-ip, Rust) — a Logix-family
+  EtherNet/IP + CIP client. Useful for building valid seed requests, and a
+  cargo-fuzz + ASan target in its own right: the wire decoders and the client-side
+  reply parsers are reachable in-process, the latter through a build-gated accessor.
+  A ~125M-execution ASan pass over both found no memory-safety or panic-DoS issue
+  (the wire path is safe Rust; the `unsafe` is confined to the outbound FFI exports).
 - Wireshark `enip` / `cip` dissectors; ODVA CIP Vol. 1/2.
 - Real full-stack targets for the interesting surface: Rockwell ControlLogix,
   Moxa MGate.
@@ -173,6 +179,9 @@ lesson: confirm the stack *implements* the surface before trusting a "clean" run
 - Implicit I/O (UDP 2222) and the Forward_Open amplification path — out of scope
   here; a separate guide.
 - Backplane-traversal reach via Unconnected_Send on real multi-module chassis.
+- The pure-Rust client path (rust-ethernet-ip) is robustness-clean under ASan; the
+  memory-safety bugs for this protocol, if any remain, are in the C adapters (OpENer,
+  vendor stacks), not the Rust client.
 
 *Worked example: `protocols/ethernetip/fuzzer.py` (10 categories incl. Logix tag +
 PCCC + the 2026 path/embedded-length CVE cases); responder

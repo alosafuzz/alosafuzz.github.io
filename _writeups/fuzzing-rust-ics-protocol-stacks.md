@@ -91,6 +91,21 @@ With the window open, one fuzz target routes a selector byte to one decoder and 
 its `unpack_from_slice` on the rest of the input. libFuzzer's coverage feedback then
 explores all of them in one campaign.
 
+The window does not have to be a module of re-exports. When the decoder you want is a
+private method on a stateful client, reached in production only behind an async network
+call, the same `fuzzing` cfg exposes it as a thin accessor that calls the real private
+method verbatim. A pure-Rust EtherNet/IP client keeps its reply parsers that way:
+`parse_attributes_response`, `parse_template_attributes_response`,
+`parse_template_response_chunk`, `decode_array_bytes` and `parse_bool_array_dword_response`
+are private, invoked only after a `send_cip_request` has already done the socket I/O. A
+handful of `#[cfg(fuzzing)] pub fn fuzz_*` methods, plus re-gating the crate's own
+`#[cfg(test)]` unconnected-client constructor to `#[cfg(any(test, fuzzing))]`, lets a fuzz
+target build a client with no socket and hand each parser the reply bytes a malicious or
+malfunctioning controller would send. The accessors change no parser logic and compile
+only under cargo-fuzz, so a normal build never sees them. It is the same build-gated
+window, applied one level deeper: to private methods behind the async boundary rather than
+to `pub(crate)` types in a synchronous decode layer.
+
 ## Worked example: ethercrab, a pure-Rust EtherCAT MainDevice
 
 [ethercrab](https://github.com/ethercrab-rs/ethercrab) is an async-first EtherCAT
@@ -161,6 +176,18 @@ the address sanitizer with debug assertions on for overflow and a timeout for ha
 overflow abort, no hang, and flat peak memory, which is the part that matters for a connect parser: it
 bounds the allocations it makes off wire count and length fields instead of trusting them.
 
+rust-ethernet-ip is the same answer from the other direction, and a useful one because its `unsafe`
+count looks alarming at first. It is a Logix-family EtherNet/IP and CIP client with 173 `unsafe` blocks,
+and every one is in the FFI module that exports the library to C#, Python and C. That is the outbound
+ABI, not a path inbound wire bytes reach. The protocol, UDT and tag-path crates that actually decode a
+reply contain no `unsafe` at all, so the corruption class is gone by construction and only availability
+is left to find. Two harnesses, one over the library wire decoders and one over the client-side reply
+parsers reached through the accessor window above, ran to about 125 million executions under the address
+sanitizer with debug assertions on. No panic, no overflow abort, no sanitizer report. The reply parsers
+guard every index before they read it, and the UDT member-size arithmetic saturates rather than
+subtracting a larger offset from a smaller size into an overflow. The `unsafe` count told me nothing
+about the attacker's reach; where the blocks sit told me everything.
+
 ## The same holds in Go
 
 The method carries to any memory-safe language, and Go made a clean corroboration. Go has no `unsafe`
@@ -192,9 +219,9 @@ leave safe code. A Rust ICS stack is not safe just because it is Rust; the parse
 up to the first `unsafe` block, and the derive macros that make zero-copy decoding ergonomic are
 generating those blocks for you, out of sight. Find them, point the address sanitizer at them, and open
 an in-crate window so you are fuzzing the real private decoders and not a drifted copy. Where the path
-has no `unsafe` at all, as in pnio-rs and in the Go stacks, the corruption class is simply gone and the
-only thing left to find is an availability bug: a panic, an overflow, an unbounded allocation, a hang.
-Four stacks in, across Rust and Go, the answer kept coming back the same, that the bounds and count
-checks are there before the index. That is a result worth writing down, both because a clean parser is
+has no `unsafe` at all, as in pnio-rs, in rust-ethernet-ip, and in the Go stacks, the corruption class
+is simply gone and the only thing left to find is an availability bug: a panic, an overflow, an
+unbounded allocation, a hang. Five stacks in, across Rust and Go, the answer kept coming back the same,
+that the bounds and count checks are there before the index. That is a result worth writing down, both because a clean parser is
 worth knowing about and because the next person does not have to repeat the run. When the check is
 missing, the sanitizer or the panic will say so on the first short frame.
